@@ -192,7 +192,6 @@ class MainWindowUI(QMainWindow):
         self.form_layout.addRow(QLabel("生年月日:"), self.dob_input)
         self.dod_input = QDateEdit()
         self.dod_input.setDisplayFormat("yyyy-MM-dd")
-        self.dod_input.setNullable(True)
         self.dod_input.setSpecialValueText(" ")
         self.dod_input.setDate(self.dod_input.minimumDate())
         self.form_layout.addRow(QLabel("死亡年月日:"), self.dod_input)
@@ -862,7 +861,7 @@ class MainWindowUI(QMainWindow):
         file_menu.addAction(self.export_png_action)
 
         # PDF Export Action (created as self attribute)
-        self.export_pdf_action = QAction(self.style().standardIcon(QStyle.SP_FileDialogPrintButton), "PDFとして出力...", self)
+        self.export_pdf_action = QAction(QIcon.fromTheme("document-print", self.style().standardIcon(QStyle.SP_FileIcon)), "PDFとして出力...", self)
         self.export_pdf_action.setToolTip("現在の相続関係図をPDFファイルとして直接出力します。")
         self.export_pdf_action.triggered.connect(self._on_export_diagram_as_pdf)
         file_menu.addAction(self.export_pdf_action)
