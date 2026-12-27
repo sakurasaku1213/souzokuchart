@@ -1,6 +1,7 @@
 import csv
 import os # For test file cleanup
-from datetime import datetime
+from datetime import date, datetime
+from zipfile import BadZipFile
 
 import openpyxl
 
@@ -119,7 +120,7 @@ def _normalize_person_data(row_dict: dict) -> dict:
                     f"日付フィールド「{user_facing_header}」の値「{date_val}」は "
                     "YYYY-MM-DD (または YYYY/MM/DD, YYYY.MM.DD) 形式で入力してください。"
                 )
-        elif isinstance(date_val, datetime):  # From openpyxl
+        elif isinstance(date_val, date):  # Excel date or datetime
             normalized[date_field_internal_attr] = date_val.strftime("%Y-%m-%d")
         elif date_val is None:
             pass  # Keep as None
@@ -137,148 +138,65 @@ def _normalize_person_data(row_dict: dict) -> dict:
     return normalized
 
 
+def _read_people(rows, source: str) -> list[dict]:
+    """Use the same column mapping and validation for CSV and Excel."""
+    headers = [str(h).strip() if h is not None else "" for h in next(rows, ())]
+    if not any(headers):
+        if source == "CSV":
+            raise ImportFormatError("CSVファイルにヘッダー行が見つかりません。")
+        raise ImportFormatError("Excelファイルからヘッダー行を読み取れませんでした。")
+    for required in REQUIRED_EXTERNAL_HEADERS:
+        if required not in headers:
+            raise ImportFormatError(f"{source}ファイルのヘッダーに必須項目「{required}」が見つかりません。")
+    columns = {}
+    for index, header in enumerate(headers):
+        if header not in EXPECTED_CSV_EXCEL_HEADERS:
+            continue
+        attr = EXPECTED_CSV_EXCEL_HEADERS[header]
+        if attr in columns:
+            raise ImportFormatError(f"{source}ファイルの列「{header}」が重複しています。")
+        columns[attr] = index
+
+    people = []
+    seen_ids = set()
+    for number, cells in enumerate(rows, 2):
+        if not any(cell is not None and str(cell).strip() for cell in cells):
+            continue
+        fields = {}
+        for attr, index in columns.items():
+            value = cells[index] if index < len(cells) else None
+            fields[attr] = value if isinstance(value, date) else str(value if value is not None else "").strip()
+        try:
+            person = _normalize_person_data(fields)
+            if person.get("id"):
+                if person["id"] in seen_ids:
+                    raise ImportFormatError("人物IDがほかの行と重複しています。")
+                seen_ids.add(person["id"])
+            people.append(person)
+        except ImportFormatError as exc:
+            raise ImportFormatError(f"{source}ファイルの{number}行目でエラー: {exc}") from exc
+    return people
+
+
 def import_from_csv(filepath: str) -> list[dict]:
-    """Imports person data from a CSV file.
-
-    The CSV file must have a header row. Expected headers are defined in
-    `EXPECTED_CSV_EXCEL_HEADERS`. "氏名" (name) and "続柄" (relationship)
-    are required headers. Other fields are optional.
-
-    Args:
-        filepath: The path to the CSV file.
-
-    Returns:
-        A list of dictionaries, where each dictionary represents a person's
-        data, normalized by `_normalize_person_data`.
-
-    Raises:
-        FileNotFoundError: If the CSV file does not exist at `filepath`.
-        ImportFormatError: If the CSV format is invalid (e.g., missing headers,
-            required data missing in a row, invalid values for boolean/date fields).
-        Exception: For other unexpected errors during CSV processing.
-    """
-    people_data = []
+    """Read UTF-8 with or without BOM. Do not silently discard incomplete rows."""
     try:
-        with open(filepath, mode='r', encoding='utf-8-sig', newline='') as csvfile:
-            reader = csv.DictReader(csvfile)
-
-            file_headers = reader.fieldnames
-            if not file_headers:
-                raise ImportFormatError("CSVファイルにヘッダー行が見つかりません。")
-
-            for req_header in REQUIRED_EXTERNAL_HEADERS:
-                if req_header not in file_headers:
-                    raise ImportFormatError(
-                        f"CSVファイルのヘッダーに必須項目「{req_header}」が見つかりません。"
-                    )
-
-            for i, row in enumerate(reader, 1):
-                person_dict_raw = {}
-                for external_header, internal_attr_name in EXPECTED_CSV_EXCEL_HEADERS.items():
-                    # .get from DictReader row with default of empty string for missing optional columns
-                    person_dict_raw[internal_attr_name] = row.get(external_header, "").strip() \
-                        if row.get(external_header) is not None else ""
-
-                # Skip rows that are likely empty or just commas
-                if not any(person_dict_raw.get(attr) for attr in REQUIRED_EXTERNAL_HEADERS):
-                    continue
-
-                try:
-                    normalized_data = _normalize_person_data(person_dict_raw)
-                    people_data.append(normalized_data)
-                except ImportFormatError as e:
-                    raise ImportFormatError(f"CSVファイルの{i+1}行目（データ行{i}）でエラー: {e}")
-
-    except FileNotFoundError:
-        raise
-    except csv.Error as e:
-        raise ImportFormatError(f"CSVファイルの読み込み中にエラーが発生しました: {e}")
-    except ImportFormatError:
-        raise
-    except Exception as e:
-        raise Exception(f"CSVファイルの処理中に予期せぬエラーが発生しました: {e}")
-
-    return people_data
+        with open(filepath, encoding="utf-8-sig", newline="") as stream:
+            return _read_people(csv.reader(stream, strict=True), "CSV")
+    except (csv.Error, UnicodeDecodeError) as exc:
+        raise ImportFormatError(f"CSVファイルを読み取れません。UTF-8のCSVを指定してください。{exc}") from exc
 
 
 def import_from_excel(filepath: str) -> list[dict]:
-    """Imports person data from an Excel (.xlsx) file.
-
-    Assumes data is in the first active sheet. The first row must be headers.
-    Expected headers are defined in `EXPECTED_CSV_EXCEL_HEADERS`.
-    "氏名" (name) and "続柄" (relationship) are required headers.
-
-    Args:
-        filepath: The path to the Excel file.
-
-    Returns:
-        A list of dictionaries, where each dictionary represents a person's
-        data, normalized by `_normalize_person_data`.
-
-    Raises:
-        FileNotFoundError: If the Excel file does not exist at `filepath`.
-        ImportFormatError: If the Excel format is invalid (e.g., .xlsx format error,
-            missing headers, required data missing, invalid values).
-        Exception: For other unexpected errors during Excel processing.
-    """
-    people_data = []
+    """Read the active sheet, always closing the workbook after validation."""
     try:
         workbook = openpyxl.load_workbook(filepath, data_only=True)
-        sheet = workbook.active
-
-        if sheet.max_row < 1:
-            raise ImportFormatError("Excelファイルが空か、ヘッダー行がありません。")
-
-        header_row_iter = sheet.iter_rows(min_row=1, max_row=1, values_only=True)
-        header_row_values = next(header_row_iter, None)
-        if not header_row_values:
-             raise ImportFormatError("Excelファイルからヘッダー行を読み取れませんでした。")
-
-        header_row = [str(h).strip() if h is not None else "" for h in header_row_values]
-
-        for req_header in REQUIRED_EXTERNAL_HEADERS:
-            if req_header not in header_row:
-                raise ImportFormatError(
-                    f"Excelファイルのヘッダーに必須項目「{req_header}」が見つかりません。"
-                )
-
-        for i, row_values_tuple in enumerate(sheet.iter_rows(min_row=2, values_only=True), 2):
-            if not any(row_values_tuple):
-                continue
-
-            person_dict_raw = {}
-            for external_header, internal_attr_name in EXPECTED_CSV_EXCEL_HEADERS.items():
-                try:
-                    col_idx = header_row.index(external_header)
-                    cell_val = row_values_tuple[col_idx]
-
-                    if isinstance(cell_val, datetime):
-                        person_dict_raw[internal_attr_name] = cell_val # Pass datetime directly to normalize
-                    elif cell_val is not None:
-                        person_dict_raw[internal_attr_name] = str(cell_val).strip()
-                    else:
-                        person_dict_raw[internal_attr_name] = None
-                except (ValueError, IndexError):
-                    person_dict_raw[internal_attr_name] = None
-
-            try:
-                normalized_data = _normalize_person_data(person_dict_raw)
-                people_data.append(normalized_data)
-            except ImportFormatError as e:
-                raise ImportFormatError(f"Excelファイルの{i}行目でエラー: {e}")
-
-    except FileNotFoundError:
-        raise
-    except openpyxl.utils.exceptions.InvalidFileException:
-        raise ImportFormatError(
-            f"Excelファイル形式が無効です。xlsx形式のファイルのみ対応しています: {filepath}"
-        )
-    except ImportFormatError:
-        raise
-    except Exception as e:
-        raise Exception(f"Excelファイルの処理中に予期せぬエラーが発生しました: {e}")
-
-    return people_data
+    except (openpyxl.utils.exceptions.InvalidFileException, BadZipFile, KeyError) as exc:
+        raise ImportFormatError("Excelファイル形式が無効です。xlsx形式を指定してください。") from exc
+    try:
+        return _read_people(workbook.active.iter_rows(values_only=True), "Excel")
+    finally:
+        workbook.close()
 
 
 if __name__ == '__main__':

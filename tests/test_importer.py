@@ -242,4 +242,48 @@ def test_csv_date_normalization_dots():
     data = import_from_csv(temp_file)
     assert data[0]["date_of_birth"] == "1998-01-05"
 
-```
+
+@pytest.fixture(params=["csv", "xlsx"])
+def read_table(request, tmp_path):
+    def read(headers, rows):
+        target = tmp_path / ("input." + request.param)
+        if request.param == "csv":
+            create_temp_csv(str(target), headers, rows)
+            return import_from_csv(str(target))
+        create_temp_excel(str(target), headers, rows)
+        return import_from_excel(str(target))
+    return read
+
+
+def test_reordered_headers_and_empty_lines(read_table):
+    people = read_table(["続柄", " 氏名 ", "ID"], [
+        ["", "", ""], ["子", " 甲 ", "001"], ["子", "乙", ""]
+    ])
+    assert [row["name"] for row in people] == ["甲", "乙"]
+    assert people[0]["id"] == "001"
+    assert people[1]["id"] is None
+    assert all(row["is_alive"] and not row["waived_inheritance"] for row in people)
+
+
+def test_invalid_row_is_not_discarded(read_table):
+    with pytest.raises(ImportFormatError, match="4行目.*氏名"):
+        read_table(["氏名", "続柄", "住所"], [["甲", "子", ""], [], ["", "", "架空"]])
+
+
+def test_ambiguous_columns(read_table):
+    with pytest.raises(ImportFormatError, match="氏名.*重複"):
+        read_table(["氏名", "続柄", " 氏名 "], [["甲", "子", "乙"]])
+
+
+def test_duplicate_id(read_table):
+    with pytest.raises(ImportFormatError, match="3行目.*ID.*重複"):
+        read_table(["ID", "氏名", "続柄"], [["1", "甲", "子"], ["1", "乙", "子"]])
+
+
+def test_date_and_living_status(read_table):
+    people = read_table(["氏名", "続柄", "生死", "死亡年月日"], [
+        ["甲", "被相続人", "死亡", "2024.2.29"], ["乙", "子", "生存", "1999-12-31"]
+    ])
+    assert [person["date_of_death"] for person in people] == ["2024-02-29", None]
+    with pytest.raises(ImportFormatError, match="2行目.*死亡年月日"):
+        read_table(["氏名", "続柄", "生死", "死亡年月日"], [["甲", "被相続人", "死亡", "2023.2.29"]])
